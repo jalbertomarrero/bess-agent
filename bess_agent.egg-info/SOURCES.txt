@@ -1,0 +1,15 @@
+README.md
+pyproject.toml
+bess_agent/__init__.py
+bess_agent/data.py
+bess_agent/financials.py
+bess_agent/simulate.py
+bess_agent.egg-info/PKG-INFO
+bess_agent.egg-info/SOURCES.txt
+bess_agent.egg-info/dependency_links.txt
+bess_agent.egg-info/requires.txt
+bess_agent.egg-info/top_level.txt
+tests/test_data.py
+tests/test_financials.py
+tests/test_price_csv.py
+tests/test_simulate.py

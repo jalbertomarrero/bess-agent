@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: bess-agent
+Version: 0.1.0
+Summary: Deterministic BESS/PV business-case tools (milestone 1 of a Claude tool-use agent)
+Requires-Python: >=3.10
+Requires-Dist: numpy>=1.26
+Requires-Dist: pandas>=2.0
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Provides-Extra: plotting
+Requires-Dist: matplotlib>=3.7; extra == "plotting"
+Provides-Extra: entsoe
+Requires-Dist: entsoe-py>=0.6; extra == "entsoe"

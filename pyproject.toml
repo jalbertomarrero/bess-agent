@@ -1,0 +1,22 @@
+[project]
+name = "bess-agent"
+version = "0.1.0"
+description = "Deterministic BESS/PV business-case tools (milestone 1 of a Claude tool-use agent)"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "pandas>=2.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+plotting = ["matplotlib>=3.7"]
+entsoe = ["entsoe-py>=0.6"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["bess_agent"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
