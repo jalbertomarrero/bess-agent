@@ -60,6 +60,69 @@ class Tariff:
     grid_adder_eur_per_kwh: float = 0.10  # network fees, levies, supplier margin
     demand_charge_eur_per_kw_month: float = 8.0  # on the monthly peak import kW
     export_factor: float = 1.0  # export price = max(spot, 0) * factor
+    max_import_kw: float | None = None  # optional grid connection import cap (kW)
+    max_export_kw: float | None = None  # optional grid connection export cap (kW)
+
+    def __post_init__(self) -> None:
+        if self.max_import_kw is not None and self.max_import_kw < 0:
+            raise ValueError("max_import_kw must be >= 0")
+        if self.max_export_kw is not None and self.max_export_kw < 0:
+            raise ValueError("max_export_kw must be >= 0")
+
+
+# Indicative Swiss C&I DSO tariff presets (placeholders, not binding DSO quotes).
+# Underlying rates are documented in CHF and converted to EUR via swiss_tariff_preset().
+#   grid_adder_chf_per_kwh: network usage (Netznutzung) + Swissgrid/KEV/Stromreserve levies
+#   demand_charge_chf_per_kw_month: monthly peak power charge (Leistungspreis)
+#   export_factor: feed-in tariff fraction of positive Day-Ahead spot price
+SWISS_TARIFF_PRESETS: dict[str, dict[str, float | str]] = {
+    "ch_ci_lv": {
+        "description": "Indicative Swiss C&I low-voltage (Netzebene 7): 11.5 Rp./kWh grid+levies, 9.50 CHF/kW/mo",
+        "grid_adder_chf_per_kwh": 0.115,
+        "demand_charge_chf_per_kw_month": 9.50,
+        "export_factor": 0.90,
+    },
+    "ch_ci_mv": {
+        "description": "Indicative Swiss C&I medium-voltage (Netzebene 5): 7.5 Rp./kWh grid+levies, 8.00 CHF/kW/mo",
+        "grid_adder_chf_per_kwh": 0.075,
+        "demand_charge_chf_per_kw_month": 8.00,
+        "export_factor": 0.95,
+    },
+    "ch_ci_hv": {
+        "description": "Indicative Swiss C&I high-voltage (Netzebene 3): 5.0 Rp./kWh grid+levies, 6.50 CHF/kW/mo",
+        "grid_adder_chf_per_kwh": 0.050,
+        "demand_charge_chf_per_kw_month": 6.50,
+        "export_factor": 1.00,
+    },
+}
+
+
+def swiss_tariff_preset(
+    name: str,
+    chf_per_eur: float = 0.93,
+    max_import_kw: float | None = None,
+    max_export_kw: float | None = None,
+) -> Tariff:
+    """Build an EUR-denominated ``Tariff`` from an indicative Swiss C&I preset.
+
+    Converts the documented CHF/Rp. DSO rates in ``SWISS_TARIFF_PRESETS`` to EUR
+    using ``chf_per_eur`` so all downstream simulation, optimization, and
+    financial calculations remain strictly EUR-denominated.
+    """
+    if name not in SWISS_TARIFF_PRESETS:
+        raise ValueError(
+            f"unknown Swiss tariff preset {name!r}; choose from {tuple(SWISS_TARIFF_PRESETS)}"
+        )
+    if chf_per_eur <= 0:
+        raise ValueError("chf_per_eur must be > 0")
+    spec = SWISS_TARIFF_PRESETS[name]
+    return Tariff(
+        grid_adder_eur_per_kwh=float(spec["grid_adder_chf_per_kwh"]) / chf_per_eur,
+        demand_charge_eur_per_kw_month=float(spec["demand_charge_chf_per_kw_month"]) / chf_per_eur,
+        export_factor=float(spec["export_factor"]),
+        max_import_kw=max_import_kw,
+        max_export_kw=max_export_kw,
+    )
 
 
 def _check_inputs(load: pd.Series, pv: pd.Series, spot: pd.Series) -> float:
@@ -211,11 +274,20 @@ class SimResult:
             c["import_cost_eur"] - c["export_revenue_eur"]
         )
         demand = b["demand_charge_eur"] - c["demand_charge_eur"]
-        return {
+        out = {
             "energy_savings_eur": energy,
             "demand_savings_eur": demand,
-            "annual_savings_eur": energy + demand,
+            "annual_savings_eur": b["total_cost_eur"] - c["total_cost_eur"],
         }
+        if "imbalance_cost_eur" in b or "imbalance_cost_eur" in c:
+            out["imbalance_savings_eur"] = b.get("imbalance_cost_eur", 0.0) - c.get(
+                "imbalance_cost_eur", 0.0
+            )
+        if "reserve_revenue_eur" in b or "reserve_revenue_eur" in c:
+            out["reserve_revenue_eur"] = c.get("reserve_revenue_eur", 0.0) - b.get(
+                "reserve_revenue_eur", 0.0
+            )
+        return out
 
     def stats(self) -> dict:
         if self.battery is None:

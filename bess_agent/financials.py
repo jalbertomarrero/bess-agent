@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .simulate import Battery, Tariff, simulate
+from .simulate import Battery, SimResult, Tariff, simulate
 
 
 @dataclass(frozen=True)
@@ -78,30 +78,23 @@ def payback_years(cf: np.ndarray) -> float | None:
     return None
 
 
-def evaluate_case(
-    load_kw: pd.Series,
-    pv_kw: pd.Series,
-    spot_eur_mwh: pd.Series,
-    battery: Battery,
-    tariff: Tariff,
-    strategy: str,
+def evaluate_result(
+    res: SimResult,
     cost_model: CostModel = CostModel(),
-    peak_threshold_kw: float | None = None,
 ) -> dict:
-    """Simulate one year, then compute lifetime economics. Needs ~a full year of data."""
-    span_days = (load_kw.index[-1] - load_kw.index[0]).days + 1
+    """Compute lifetime economics from any full-year ``SimResult`` (rule-based or LP)."""
+    if res.battery is None:
+        raise ValueError("evaluate_result requires a SimResult with a Battery")
+    span_days = (res.grid_kw.index[-1] - res.grid_kw.index[0]).days + 1
     if span_days < 360:
         raise ValueError(
             f"profile covers {span_days} days; annual economics need about a full year (>= 360 days)"
         )
-    res = simulate(
-        load_kw, pv_kw, spot_eur_mwh, battery, tariff, strategy, peak_threshold_kw=peak_threshold_kw
-    )
     summ = res.summary()
     life = estimate_lifetime_years(summ["efc_per_year"], cost_model)
     years = max(int(math.floor(life)), 1)
     fade = capacity_fade_per_year(life, cost_model)
-    capex = cost_model.capex(battery)
+    capex = cost_model.capex(res.battery)
     opex = capex * cost_model.opex_pct_of_capex
     cf = cashflows(summ["annual_savings_eur"], capex, opex, years, fade)
     r = irr(cf)
@@ -116,6 +109,58 @@ def evaluate_case(
         }
     )
     return summ
+
+
+def evaluate_case(
+    load_kw: pd.Series,
+    pv_kw: pd.Series,
+    spot_eur_mwh: pd.Series,
+    battery: Battery,
+    tariff: Tariff,
+    strategy: str,
+    cost_model: CostModel = CostModel(),
+    peak_threshold_kw: float | None = None,
+    regime=None,
+    imbalance_eur_mwh: pd.Series | None = None,
+    forecast_error_kw: pd.Series | None = None,
+    reserve_price_eur_per_mw_h: pd.Series | None = None,
+) -> dict:
+    """Simulate or LP-optimize one year, then compute lifetime economics.
+
+    Needs ~a full year of data (>= 360 days). Pass a Milestone 1 strategy name
+    (``"self_consumption"``, ``"peak_shaving"``, ``"arbitrage"``) or an LP
+    strategy (``"lp"`` / ``"lp:da_only"`` / ``"lp:single_imbalance_2026"`` /
+    ``"lp:flexibility_stack"``).
+    """
+    span_days = (load_kw.index[-1] - load_kw.index[0]).days + 1
+    if span_days < 360:
+        raise ValueError(
+            f"profile covers {span_days} days; annual economics need about a full year (>= 360 days)"
+        )
+    if strategy == "lp" or strategy.startswith("lp:"):
+        from .optimize import optimize_dispatch
+
+        effective_regime = (
+            regime
+            if regime is not None
+            else ("da_only" if strategy == "lp" else strategy.split(":", 1)[1])
+        )
+        res = optimize_dispatch(
+            load_kw,
+            pv_kw,
+            spot_eur_mwh,
+            battery,
+            tariff,
+            regime=effective_regime,
+            imbalance_eur_mwh=imbalance_eur_mwh,
+            forecast_error_kw=forecast_error_kw,
+            reserve_price_eur_per_mw_h=reserve_price_eur_per_mw_h,
+        )
+    else:
+        res = simulate(
+            load_kw, pv_kw, spot_eur_mwh, battery, tariff, strategy, peak_threshold_kw=peak_threshold_kw
+        )
+    return evaluate_result(res, cost_model)
 
 
 def sweep_sizes(

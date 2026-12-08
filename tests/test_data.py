@@ -6,9 +6,11 @@ from bess_agent import (
     load_profile_csv,
     make_index,
     plot_profiles,
+    synthetic_imbalance_prices,
     synthetic_load,
     synthetic_prices,
     synthetic_pv,
+    synthetic_reserve_prices,
     validate_profile,
 )
 
@@ -64,9 +66,44 @@ def test_plot_profiles_shows_load_pv_and_spot(site):
     matplotlib.pyplot.close(fig)
 
 
+def test_plot_profiles_with_imbalance_and_reserve(site):
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+
+    imb = synthetic_imbalance_prices(site.spot, seed=3)
+    res = synthetic_reserve_prices(site.index, product="fcr", seed=4)
+
+    # Imbalance only -> 2 axes, Imbalance added to price_axis (EUR/MWh)
+    fig1, axes1 = plot_profiles(site.load, site.pv, site.spot, imbalance=imb)
+    assert len(axes1) == 2
+    power_axis, price_axis = axes1
+    assert price_axis.get_ylabel() == "Price (EUR/MWh)"
+    assert [line.get_label() for line in power_axis.lines + price_axis.lines] == [
+        "Load", "PV", "Spot", "Imbalance",
+    ]
+    matplotlib.pyplot.close(fig1)
+
+    # Imbalance + reserve -> 3 axes, Reserve on lower EUR/MW/h subplot
+    fig2, axes2 = plot_profiles(
+        site.load, site.pv, site.spot, imbalance=imb, reserve=res
+    )
+    assert len(axes2) == 3
+    power_axis2, price_axis2, reserve_axis2 = axes2
+    assert price_axis2.get_ylabel() == "Price (EUR/MWh)"
+    assert reserve_axis2.get_ylabel() == "Reserve price (EUR/MW/h)"
+    assert [line.get_label() for line in reserve_axis2.lines] == ["Reserve"]
+    matplotlib.pyplot.close(fig2)
+
+
 def test_plot_profiles_rejects_misaligned_indexes(site):
     with pytest.raises(ValueError, match="identical indexes"):
         plot_profiles(site.load, site.pv, site.spot.iloc[:-1])
+    imb = synthetic_imbalance_prices(site.spot, seed=3)
+    res = synthetic_reserve_prices(site.index, product="fcr", seed=4)
+    with pytest.raises(ValueError, match="imbalance"):
+        plot_profiles(site.load, site.pv, site.spot, imbalance=imb.iloc[:-1])
+    with pytest.raises(ValueError, match="reserve"):
+        plot_profiles(site.load, site.pv, site.spot, reserve=res.iloc[:-1])
 
 
 def test_generators_reject_bad_index():
@@ -107,3 +144,66 @@ def test_load_profile_csv_roundtrip_and_bad_rows(tmp_path, site):
     s, rep = load_profile_csv(path)
     assert len(s) == len(site.index) - 1
     assert not rep.ok and any("unparseable" in i for i in rep.issues)
+
+
+def test_synthetic_imbalance_prices_reproducible_and_plausible(site):
+    imb = synthetic_imbalance_prices(site.spot, seed=3)
+    assert imb.name == "imbalance_eur_mwh"
+    assert imb.index.equals(site.spot.index)
+    assert not imb.isna().any()
+    assert imb.min() >= -500.0 and imb.max() <= 1500.0
+    # Anchored near spot but more volatile at 15-min resolution
+    assert abs(imb.mean() - site.spot.mean()) < 15.0
+    assert imb.std() > site.spot.std()
+    pd.testing.assert_series_equal(imb, synthetic_imbalance_prices(site.spot, seed=3))
+    assert not synthetic_imbalance_prices(site.spot, seed=9).equals(imb)
+
+    bad_spot = site.spot.copy()
+    bad_spot.iloc[0] = np.nan
+    with pytest.raises(ValueError, match="NaN"):
+        synthetic_imbalance_prices(bad_spot)
+    with pytest.raises(ValueError, match="spread_std_eur_mwh"):
+        synthetic_imbalance_prices(site.spot, spread_std_eur_mwh=-1.0)
+    with pytest.raises(ValueError, match="spike_prob"):
+        synthetic_imbalance_prices(site.spot, spike_prob=1.5)
+
+
+def test_synthetic_reserve_prices_blocks_and_calibration(site):
+    fcr = synthetic_reserve_prices(site.index, product="fcr", seed=4)
+    assert fcr.name == "reserve_eur_per_mw_h"
+    assert fcr.index.equals(site.index)
+    assert (fcr > 0).all()
+    # Constant across each 4-hour block (16 x 15-min steps)
+    vals = fcr.to_numpy()
+    assert (vals[0::16] == vals[15::16]).all()
+    # Gross annualized mean calibrated to ~142 EUR/kW-yr (142,000 EUR/MW-yr)
+    assert fcr.mean() == pytest.approx(142_000.0 / 8760.0, rel=1e-6)
+    pd.testing.assert_series_equal(fcr, synthetic_reserve_prices(site.index, product="fcr", seed=4))
+    assert not synthetic_reserve_prices(site.index, product="fcr", seed=9).equals(fcr)
+
+    afrr = synthetic_reserve_prices(site.index, product="afrr_capacity", mean_gross_eur_per_mw_h=25.0)
+    assert afrr.mean() == pytest.approx(25.0, rel=1e-6)
+
+    with pytest.raises(ValueError, match="unknown reserve product"):
+        synthetic_reserve_prices(site.index, product="mfrr")
+    with pytest.raises(ValueError, match="mean_gross_eur_per_mw_h"):
+        synthetic_reserve_prices(site.index, mean_gross_eur_per_mw_h=0.0)
+
+
+def test_collapse_single_imbalance_verifies_long_equals_short():
+    from scripts.fetch_imbalance_prices import collapse_single_imbalance
+
+    idx = pd.date_range("2026-01-01", periods=8, freq="15min")
+    single_df = pd.DataFrame(
+        {"Long": [80.0, 95.0, -10.0, 120.0, 60.0, 70.0, 85.0, 90.0],
+         "Short": [80.0, 95.0, -10.0, 120.0, 60.0, 70.0, 85.0, 90.0]},
+        index=idx,
+    )
+    s = collapse_single_imbalance(single_df)
+    assert s.name == "imbalance_eur_mwh"
+    np.testing.assert_allclose(s.to_numpy(), single_df["Long"].to_numpy())
+
+    dual_df = single_df.copy()
+    dual_df.loc[idx[2], "Short"] = 140.0
+    with pytest.raises(ValueError, match="dual-priced"):
+        collapse_single_imbalance(dual_df)

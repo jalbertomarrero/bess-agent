@@ -9,6 +9,7 @@ dependencies = ["numpy>=1.26", "pandas>=2.0"]
 dev = ["pytest>=8"]
 plotting = ["matplotlib>=3.7"]
 entsoe = ["entsoe-py>=0.6"]
+optimize = ["scipy>=1.12"]
 
 [build-system]
 requires = ["setuptools>=68"]

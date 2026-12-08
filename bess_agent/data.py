@@ -29,13 +29,24 @@ def plot_profiles(
     load: pd.Series,
     pv: pd.Series,
     spot: pd.Series,
-) -> tuple[Figure, tuple[Axes, Axes]]:
-    """Plot load and PV power with spot price on a secondary y-axis.
+    imbalance: pd.Series | None = None,
+    reserve: pd.Series | None = None,
+) -> tuple[Figure, tuple[Axes, ...]]:
+    """Plot load and PV power with spot (and optional imbalance / reserve) prices.
 
     Install the optional plotting dependency with ``pip install bess-agent[plotting]``.
+
+    When ``imbalance`` (EUR/MWh) is provided, it is plotted on the secondary
+    price axis alongside ``spot``. When ``reserve`` (EUR/MW/h) is provided, a
+    shared-x lower subplot is added so reserve capacity prices keep their own
+    unit and scale.
     """
     if not load.index.equals(pv.index) or not load.index.equals(spot.index):
         raise ValueError("load, pv, and spot must have identical indexes")
+    if imbalance is not None and not load.index.equals(imbalance.index):
+        raise ValueError("imbalance must have identical index to load, pv, and spot")
+    if reserve is not None and not load.index.equals(reserve.index):
+        raise ValueError("reserve must have identical index to load, pv, and spot")
 
     try:
         import matplotlib.pyplot as plt
@@ -44,21 +55,61 @@ def plot_profiles(
             "plot_profiles requires matplotlib; install bess-agent[plotting]"
         ) from exc
 
-    fig, power_axis = plt.subplots()
+    if reserve is not None:
+        fig, (power_axis, reserve_axis) = plt.subplots(
+            2, 1, sharex=True, gridspec_kw={"height_ratios": [2, 1]}
+        )
+    else:
+        fig, power_axis = plt.subplots()
+        reserve_axis = None
+
     price_axis = power_axis.twinx()
 
     power_axis.plot(load.index, load, label="Load", color="tab:blue")
     power_axis.plot(pv.index, pv, label="PV", color="tab:orange")
     price_axis.plot(spot.index, spot, label="Spot", color="tab:green")
+    if imbalance is not None:
+        price_axis.plot(
+            imbalance.index,
+            imbalance,
+            label="Imbalance",
+            color="tab:red",
+            alpha=0.75,
+            linewidth=1.0,
+        )
 
-    power_axis.set_xlabel("Time")
     power_axis.set_ylabel("Power (kW)")
-    price_axis.set_ylabel("Spot price (EUR/MWh)")
-    power_axis.set_title("Load, PV, and spot price")
+    price_axis.set_ylabel(
+        "Price (EUR/MWh)" if imbalance is not None else "Spot price (EUR/MWh)"
+    )
+
+    if imbalance is not None and reserve is not None:
+        title = "Load, PV, spot, imbalance, and reserve prices"
+    elif imbalance is not None:
+        title = "Load, PV, spot, and imbalance prices"
+    elif reserve is not None:
+        title = "Load, PV, spot, and reserve prices"
+    else:
+        title = "Load, PV, and spot price"
+    power_axis.set_title(title)
 
     lines = power_axis.lines + price_axis.lines
     power_axis.legend(lines, [line.get_label() for line in lines])
 
+    if reserve_axis is not None:
+        reserve_axis.step(
+            reserve.index,
+            reserve,
+            where="post",
+            label="Reserve",
+            color="tab:purple",
+        )
+        reserve_axis.set_xlabel("Time")
+        reserve_axis.set_ylabel("Reserve price (EUR/MW/h)")
+        reserve_axis.legend()
+        return fig, (power_axis, price_axis, reserve_axis)
+
+    power_axis.set_xlabel("Time")
     return fig, (power_axis, price_axis)
 
 
@@ -201,6 +252,134 @@ def synthetic_prices(index: pd.DatetimeIndex, seed: int = 2) -> pd.Series:
     return pd.Series(np.repeat(price_h, 4)[: len(index)], index=index, name="spot_eur_mwh")
 
 
+def synthetic_imbalance_prices(
+    spot_eur_mwh: pd.Series,
+    spread_std_eur_mwh: float = 35.0,
+    spike_prob: float = 0.03,
+    spike_scale_eur_mwh: float = 120.0,
+    scarcity_adder_eur_mwh: float = 10.0,
+    seed: int = 3,
+) -> pd.Series:
+    """Synthetic 15-min Swiss Single Imbalance Pricing series (EUR/MWh).
+
+    SYNTHETIC DATA FOR DEV/TESTING ONLY — never present as real Swissgrid
+    settlement prices. Anchored to ``spot_eur_mwh`` with AR(1) 15-minute
+    system-balance persistence, elevated summer midday PV-forecast volatility,
+    fat-tailed short/long spikes, and a ±``scarcity_adder_eur_mwh`` add-on
+    (mimicking Swissgrid's ±10 EUR/MWh Knappheitskomponente on extreme steps).
+    """
+    if not isinstance(spot_eur_mwh, pd.Series) or not isinstance(
+        spot_eur_mwh.index, pd.DatetimeIndex
+    ):
+        raise ValueError("spot_eur_mwh must be a pd.Series with a DatetimeIndex")
+    _require_regular_days(spot_eur_mwh.index)
+    if spot_eur_mwh.isna().any():
+        raise ValueError("spot_eur_mwh contains NaN values")
+    if spread_std_eur_mwh < 0:
+        raise ValueError("spread_std_eur_mwh must be >= 0")
+    if not 0.0 <= spike_prob <= 1.0:
+        raise ValueError("spike_prob must be in [0, 1]")
+    if spike_scale_eur_mwh < 0:
+        raise ValueError("spike_scale_eur_mwh must be >= 0")
+    if scarcity_adder_eur_mwh < 0:
+        raise ValueError("scarcity_adder_eur_mwh must be >= 0")
+
+    idx = spot_eur_mwh.index
+    n = len(idx)
+    rng = np.random.default_rng(seed)
+
+    hour = idx.hour.to_numpy() + idx.minute.to_numpy() / 60.0
+    doy = idx.day_of_year.to_numpy().astype(float)
+    summer = 0.5 * (1.0 - np.cos(2 * np.pi * (doy - 15.0) / 365.0))
+    midday = np.exp(-(((hour - 13.0) / 3.0) ** 2))
+    vol_mult = 1.0 + 0.35 * summer * midday
+
+    # AR(1) innovations scaled so stationary std ≈ spread_std_eur_mwh * vol_mult
+    phi = 0.65
+    innov_std = spread_std_eur_mwh * float(np.sqrt(1.0 - phi * phi))
+    spread = _ar1(rng, n, phi, innov_std) * vol_mult
+
+    # Fat-tailed short (+) and long (-) imbalance excursions
+    if spike_prob > 0.0 and spike_scale_eur_mwh > 0.0:
+        is_spike = rng.random(n) < spike_prob
+        signs = rng.choice(np.array([-1.0, 1.0]), size=n)
+        mags = rng.exponential(spike_scale_eur_mwh, size=n)
+        spread = spread + np.where(is_spike, signs * mags, 0.0)
+
+    # Scarcity component (Knappheitskomponente) on extreme system excursions
+    if scarcity_adder_eur_mwh > 0.0 and spread_std_eur_mwh > 0.0:
+        thresh = 2.5 * spread_std_eur_mwh
+        scarcity = np.where(
+            np.abs(spread) > thresh, np.sign(spread) * scarcity_adder_eur_mwh, 0.0
+        )
+        spread = spread + scarcity
+
+    imb = np.clip(spot_eur_mwh.to_numpy(dtype=float) + spread, -500.0, 1500.0)
+    return pd.Series(imb, index=idx, name="imbalance_eur_mwh")
+
+
+_RESERVE_PRODUCTS: dict[str, float] = {
+    # Indicative gross clearing averages (EUR/MW/h) calibrated to 2024-2025 FCR
+    # Cooperation (~142 EUR/kW-yr) and indicative aFRR capacity (~180 EUR/kW-yr).
+    "fcr": 142_000.0 / 8760.0,
+    "afrr_capacity": 180_000.0 / 8760.0,
+}
+
+
+def synthetic_reserve_prices(
+    index: pd.DatetimeIndex,
+    product: str = "fcr",
+    mean_gross_eur_per_mw_h: float | None = None,
+    seed: int = 4,
+) -> pd.Series:
+    """Synthetic gross ancillary service capacity prices in EUR/MW/h (4-h blocks).
+
+    SYNTHETIC DATA FOR DEV/TESTING ONLY — never present as real Swissgrid /
+    FCR Cooperation auction clearing prices. Returns gross wholesale clearing
+    prices in ``EUR/MW/h`` held constant across each 4-hour auction block (6
+    blocks/day, 16 × 15-min steps per block), without any VPP aggregator fee
+    baked in (apply ``vpp_fee_share`` in ``PolicyRegime``).
+    """
+    _require_regular_days(index)
+    if product not in _RESERVE_PRODUCTS:
+        raise ValueError(
+            f"unknown reserve product {product!r}; choose from {tuple(_RESERVE_PRODUCTS)}"
+        )
+    target_mean = (
+        _RESERVE_PRODUCTS[product]
+        if mean_gross_eur_per_mw_h is None
+        else float(mean_gross_eur_per_mw_h)
+    )
+    if target_mean <= 0:
+        raise ValueError("mean_gross_eur_per_mw_h must be > 0")
+
+    steps_per_block = 16  # 4 hours at 15-min resolution
+    bidx = index[::steps_per_block]
+    n_b = len(bidx)
+    rng = np.random.default_rng(seed)
+
+    doy = bidx.day_of_year.to_numpy().astype(float)
+    block_hour = bidx.hour.to_numpy().astype(float)
+
+    # Seasonal + diurnal block structure: FCR peaks slightly in summer PV ramps
+    # and evening/morning blocks; aFRR capacity leans more toward winter peaks.
+    if product == "fcr":
+        season = 1.0 - 0.12 * np.cos(2 * np.pi * (doy - 15.0) / 365.0)
+        diurnal = 1.0 + 0.15 * np.sin(np.pi * (block_hour - 4.0) / 16.0)
+        sigma = 0.25
+    else:
+        season = 1.0 + 0.20 * np.cos(2 * np.pi * (doy - 15.0) / 365.0)
+        diurnal = 1.0 + 0.20 * np.sin(np.pi * (block_hour - 4.0) / 16.0)
+        sigma = 0.35
+
+    log_noise = _ar1(rng, n_b, 0.70, sigma * float(np.sqrt(1.0 - 0.70**2)))
+    raw = np.maximum(season * np.maximum(diurnal, 0.5) * np.exp(log_noise), 0.05)
+    block_prices = raw * (target_mean / float(raw.mean()))
+
+    series_vals = np.repeat(block_prices, steps_per_block)[: len(index)]
+    return pd.Series(series_vals, index=index, name="reserve_eur_per_mw_h")
+
+
 # --------------------------------------------------------------------------- #
 # Validation of user-supplied profiles
 # --------------------------------------------------------------------------- #
@@ -287,13 +466,14 @@ def load_profile_csv(
     path: str | Path,
     time_col: str | None = None,
     value_col: str | None = None,
+    time_format: str | None = None,
     **validate_kwargs,
 ) -> tuple[pd.Series, ProfileReport]:
     """Read a two-column CSV (timestamp, value) and validate it."""
     df = pd.read_csv(path)
     tcol = time_col or df.columns[0]
     vcol = value_col or df.columns[1]
-    ts = pd.to_datetime(df[tcol], errors="coerce")
+    ts = pd.to_datetime(df[tcol], format=time_format or "mixed", errors="coerce")
     s = pd.Series(
         pd.to_numeric(df[vcol], errors="coerce").to_numpy(dtype=float),
         index=pd.DatetimeIndex(ts),
@@ -312,6 +492,7 @@ def load_price_csv(
     path: str | Path,
     time_col: str | None = None,
     value_col: str | None = None,
+    time_format: str | None = None,
 ) -> tuple[pd.Series, ProfileReport]:
     """Read a spot-price CSV (timestamp, EUR/MWh) and validate it.
 
@@ -319,7 +500,11 @@ def load_price_csv(
     The returned series is named ``spot_eur_mwh``.
     """
     s, report = load_profile_csv(
-        path, time_col=time_col, value_col=value_col, allow_negative=True
+        path,
+        time_col=time_col,
+        value_col=value_col,
+        time_format=time_format,
+        allow_negative=True,
     )
     s = s.rename("spot_eur_mwh")
     return s, report
