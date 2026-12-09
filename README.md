@@ -10,7 +10,8 @@ is the P&L to Switzerland's evolving flexibility and imbalance-pricing regimes?*
 
 **Design rule:** The LLM plans, asks clarifying questions, and explains
 trade-offs; **every number comes from deterministic Python code**. The core
-`bess_agent/` package has no LLM SDK calls and requires no LLM API key.
+`bess_agent/` package has no LLM SDK calls, no network calls, and requires no
+API keys.
 
 ---
 
@@ -22,12 +23,13 @@ The project is structured in three decoupled layers:
    15-minute site profile ingestion and validation, ENTSO-E Swiss (`CH`) spot
    price fetching, rule-based single-stream dispatch, and full-year financial
    modeling (NPV, IRR, payback, size sweeps).
-2. **Layer 2 — Deterministic LP Optimizer & Policy-Regime Switch (Milestone 2 — Next):**
-   Convex optimization (`cvxpy` / `scipy`) replacing single-stream heuristics to
-   co-optimize stacked value streams (self-consumption + peak shaving +
-   Day-Ahead arbitrage) under configurable Swiss market and regulatory regimes
-   (e.g., DA-only vs. 2026 Single Imbalance Pricing / ancillary flexibility).
-3. **Layer 3 — AI Agent & Tool-Use Harness (Milestone 3 & 4 — Planned):**
+2. **Layer 2 — Deterministic LP Optimizer & Policy-Regime Switch (Milestone 2 — Complete):**
+   Monthly-coupled sparse linear programming (`scipy` / HiGHS, lazy-imported)
+   co-optimizing stacked value streams (self-consumption + monthly peak shaving
+   + Day-Ahead arbitrage) under configurable Swiss market and regulatory
+   regimes (`da_only`, `single_imbalance_2026`, `flexibility_stack`), with
+   EUR-converted Swiss C&I tariff presets and synthetic market-data generators.
+3. **Layer 3 — AI Agent & Tool-Use Harness (Milestone 3 & 4 — Next):**
    Typed tool wrappers (MCP / function-calling loop) that allow an LLM agent to
    validate site CSVs, flag missing tariff/CAPEX assumptions, run policy-regime
    comparisons, and produce auditable investment briefs backed by automated
@@ -38,17 +40,59 @@ The project is structured in three decoupled layers:
 ## Quick Start
 
 ```bash
-pip install -e ".[dev,plotting]"
-python -m pytest -q            # 31 tests, ~2 s
+pip install -e ".[dev,plotting,optimize]"
+python -m pytest -q            # 60 tests
 python examples/run_demo.py    # synthetic site, 3 rule-based strategies, size sweeps (~4 s)
 ```
 
-To fetch historical Swiss Day-Ahead prices from the ENTSO-E Transparency
-Platform, see `scripts/fetch_entsoe_prices.py` (requires an ENTSO-E API token).
+### Milestone 2 LP & Policy-Regime Example
 
-For plotting load, PV, and spot-price profiles, call `plot_profiles(load, pv, spot)`.
-The function returns the Matplotlib figure and axes so you can display or export
-them cleanly.
+```python
+from bess_agent import (
+    Battery, CostModel, PolicyRegime, evaluate_result, make_index,
+    optimize_dispatch, swiss_tariff_preset, synthetic_imbalance_prices,
+    synthetic_load, synthetic_prices, synthetic_pv, synthetic_reserve_prices,
+)
+
+idx = make_index(2025)
+load, pv, spot = synthetic_load(idx), synthetic_pv(idx), synthetic_prices(idx)
+bat = Battery(capacity_kwh=400.0, power_kw=200.0)
+tariff = swiss_tariff_preset("ch_ci_mv", chf_per_eur=0.93)
+
+# 1) Day-Ahead co-optimization (self-consumption + monthly peak shaving + arbitrage)
+res_da = optimize_dispatch(load, pv, spot, bat, tariff, regime="da_only")
+econ_da = evaluate_result(res_da, CostModel())
+
+# 2) Switzerland Jan 2026 Single Imbalance Pricing (pure passive balancing when forecast_error_kw=None)
+imb = synthetic_imbalance_prices(spot)
+res_imb = optimize_dispatch(
+    load, pv, spot, bat, tariff, regime="single_imbalance_2026", imbalance_eur_mwh=imb
+)
+
+# 3) VPP-aggregated ancillary service stacking (gross EUR/MW/h series + explicit VPP fee share)
+res_prices = synthetic_reserve_prices(idx, product="fcr")
+regime_flex = PolicyRegime(
+    name="flexibility_stack", reserve_kw=60.0, reserve_duration_h=0.5, vpp_fee_share=0.20
+)
+res_flex = optimize_dispatch(
+    load, pv, spot, bat, tariff, regime=regime_flex, reserve_price_eur_per_mw_h=res_prices
+)
+```
+
+### Fetching Historical Swiss Prices (ENTSO-E)
+
+Both scripts require an ENTSO-E API token (`ENTSOE_API_KEY`) and `pip install -e ".[entsoe]"`:
+
+- `scripts/fetch_entsoe_prices.py`: Historical `CH` Day-Ahead spot prices (`spot_eur_mwh`).
+- `scripts/fetch_imbalance_prices.py`: Historical `CH` 15-minute single imbalance prices (`imbalance_eur_mwh`, 2026+), explicitly verifying `Long == Short` before collapsing and rejecting dual-priced pre-2026 data.
+
+### Plotting
+
+Call `plot_profiles(load, pv, spot, imbalance=None, reserve=None)`. When
+`imbalance` (`EUR/MWh`) is passed, it is overlaid on the price axis alongside
+`spot`. When `reserve` (`EUR/MW/h`) is passed, a shared-x lower subplot is
+added so ancillary capacity prices keep their own scale. The function returns
+the Matplotlib figure and axes tuple.
 
 ---
 
@@ -56,48 +100,58 @@ them cleanly.
 
 | Path | Purpose |
 |---|---|
-| `bess_agent/data.py` | Synthetic load / PV / spot-price generators; `plot_profiles`; `load_profile_csv` and `validate_profile` returning human- and agent-readable issues (gaps, duplicates, negatives, wrong step size, short spans, W-vs-kW magnitude hints) |
-| `bess_agent/simulate.py` | `Battery`, `Tariff`, `simulate()` — deterministic rule-based dispatch for `self_consumption`, `peak_shaving`, and `arbitrage`; full cost breakdown including monthly demand charges |
-| `bess_agent/financials.py` | `CostModel`, cycle/calendar lifetime estimation, capacity-fade cash flows, NPV / IRR / payback, `evaluate_case()`, and `sweep_sizes()` |
+| `bess_agent/data.py` | Synthetic generators (`synthetic_load`, `synthetic_pv`, `synthetic_prices`, `synthetic_imbalance_prices`, `synthetic_reserve_prices`); `plot_profiles`; `load_profile_csv` / `load_price_csv` (with optional `time_format` and `format="mixed"` parsing) and `validate_profile` returning human- and agent-readable issues |
+| `bess_agent/simulate.py` | `Battery`, `Tariff` (with optional `max_import_kw` / `max_export_kw`), `SWISS_TARIFF_PRESETS`, `swiss_tariff_preset()`, `SimResult` (regime-aware `savings()`), and deterministic rule-based `simulate()` (`self_consumption`, `peak_shaving`, `arbitrage`) |
+| `bess_agent/optimize.py` | `REGIMES`, `PolicyRegime` (with `vpp_fee_share`), and `optimize_dispatch()` — monthly-coupled sparse LP optimizer (lazy SciPy/HiGHS) returning `SimResult` across `da_only`, `single_imbalance_2026`, and `flexibility_stack` |
+| `bess_agent/financials.py` | `CostModel`, cycle/calendar lifetime estimation, capacity-fade cash flows, NPV / IRR / payback, `evaluate_result()`, `evaluate_case()` (supporting rule-based and `"lp:<regime>"` strategies), and `sweep_sizes()` |
 | `scripts/fetch_entsoe_prices.py` | ENTSO-E Transparency Platform loader for historical `CH` Day-Ahead spot prices |
+| `scripts/fetch_imbalance_prices.py` | ENTSO-E Transparency Platform loader for `CH` 15-minute single imbalance prices (2026+, verifying `Long == Short`) |
 | `examples/run_demo.py` | End-to-end synthetic site demo comparing strategies and sweeping battery sizes |
-| `tests/` | `pytest` suite verifying energy conservation, SoC/power bounds, validation traps, and financial identities |
+| `tests/` | `pytest` suite (60 tests) verifying physics invariants, LP optimality dominance over heuristics, policy regimes, synthetic market data, plotting, validation traps, and financial identities |
 
-**Conventions:** Power in `kW`, energy in `kWh`, currency in `EUR` (Swiss `CHF`
-tariff presets planned in Milestone 2), spot prices in `EUR/MWh`, and
-**15-minute resolution** (`96` steps/day, matching European SDAC / Swiss 15-min
-MTU). The battery starts at `soc_min`; energy remaining at year end is not
-valued.
+**Conventions:** Power in `kW`, energy in `kWh`, core accounting strictly in
+`EUR` (`swiss_tariff_preset(name, chf_per_eur=0.93)` explicitly converts
+documented CHF/Rp. DSO rates to EUR), spot and imbalance prices in `EUR/MWh`,
+gross ancillary capacity prices in `EUR/MW/h` (net-to-site revenue applies
+`1 - PolicyRegime.vpp_fee_share`), and **15-minute resolution** (`96`
+steps/day, matching European SDAC / Swiss 15-min MTU). The battery starts at
+`soc_min` (or `soc_min + E_res` under `flexibility_stack`); energy remaining at
+year end is not valued.
 
 ---
 
-## Modeling Caveats (Milestone 1 Baseline)
+## Modeling Caveats
 
-Read these before trusting any output from the current rule-based engine:
+Read these before trusting any output from the engine:
 
-- **Synthetic demo data is for dev/testing only.** Demo PV is normalized to
-  1,050 kWh/kWp and synthetic prices carry a ~100 EUR/MWh average daily spread.
-  Use real site meter data alongside ENTSO-E `CH` prices for commercial work.
-- **Rule-based dispatch, not yet an optimizer.** `simulate.py` evaluates
-  `self_consumption`, `peak_shaving`, and `arbitrage` one at a time using
-  greedy heuristics. Revenue stacking requires the LP optimizer in Milestone 2.
-- **Peak-shaving hindsight & non-monotonicity.** `auto_peak_threshold()` uses
-  full-year hindsight via bisection to pick one global threshold—optimistic on
-  foresight, conservative in low-peak months, and not strictly monotone in
-  battery size.
-- **Arbitrage heuristic.** Uses each day's 25th/75th price quantiles, caps grid
-  charging at the site's monthly baseline peak (avoiding new demand charges),
-  and only trades when the spread beats round-trip losses plus a `20 EUR/MWh`
-  margin.
+- **Synthetic data is for dev/testing only.** `synthetic_load`, `synthetic_pv`
+  (normalized to 1,050 kWh/kWp), `synthetic_prices` (~100 EUR/MWh average daily
+  spread), `synthetic_imbalance_prices`, and `synthetic_reserve_prices` are
+  synthetic. Use real site meter data alongside ENTSO-E / Swissgrid market data
+  for commercial work.
+- **Rule-based vs. LP dispatch.** `simulate.py` evaluates `self_consumption`,
+  `peak_shaving`, and `arbitrage` one at a time using greedy heuristics.
+  Multi-stream revenue stacking requires `optimize_dispatch()` in `optimize.py`.
+- **LP perfect foresight upper bound.** `optimize_dispatch()` solves
+  monthly-coupled LPs with perfect foresight within each calendar month; treat
+  LP savings as a deterministic upper bound on dispatch value rather than a
+  forecast-constrained real-time controller.
+- **Peak-shaving hindsight & non-monotonicity (rule-based).**
+  `auto_peak_threshold()` uses full-year hindsight via bisection to pick one
+  global threshold—optimistic on foresight, conservative in low-peak months,
+  and not strictly monotone in battery size.
+- **Arbitrage heuristic (rule-based).** Uses each day's 25th/75th price
+  quantiles, caps grid charging at the site's monthly baseline peak, and only
+  trades when the spread beats round-trip losses plus a `20 EUR/MWh` margin.
 - **Placeholder commercial defaults.** Default `Tariff` (`0.10 EUR/kWh` import
-  adder, `8.0 EUR/kW/month` demand charge, `export_factor=1.0`) and `CostModel`
-  (`300 EUR/kWh`, `100 EUR/kW`, `1.5%/yr` O&M, `6%` discount rate, `15 yr` /
-  `6,000 EFC` life) are placeholders, not quotes. Under these defaults,
-  single-stream cases often yield negative NPV—which is precisely why tariff
-  structure, CAPEX, and multi-stream stacking dominate the investment case.
-- **Not yet modeled in Milestone 1:** Cycling degradation cost inside dispatch,
-  grid-connection/export caps, negative-price curtailment, ancillary services
-  (FCR/aFRR), single imbalance pricing exposure, and taxes/inflation.
+  adder, `8.0 EUR/kW/month` demand charge, `export_factor=1.0`), indicative
+  `SWISS_TARIFF_PRESETS` (`ch_ci_lv`, `ch_ci_mv`, `ch_ci_hv`),
+  `vpp_fee_share=0.20`, and `CostModel` (`300 EUR/kWh`, `100 EUR/kW`, `1.5%/yr`
+  O&M, `6%` discount rate, `15 yr` / `6,000 EFC` life) are placeholders, not
+  quotes.
+- **Not yet modeled:** Time-of-use high/low (HT/NT) DSO tariff windows,
+  stochastic / imperfect-forecast MPC dispatch, ancillary activation energy
+  cycling wear, and taxes/inflation.
 
 ---
 
@@ -108,25 +162,27 @@ Read these before trusting any output from the current rule-based engine:
   rule-based dispatch (`simulate.py`), and financial modeling (`financials.py`)
   backed by unit tests.
 
-### Milestone 2 — LP Dispatch Optimizer & Swiss Policy-Regime Switch *(Next)*
-- **Stacked-value LP optimizer (`bess_agent/optimize.py`):** Co-optimize
-  self-consumption, monthly peak shaving, and Day-Ahead arbitrage in a single
-  deterministic solver (`cvxpy` / `scipy`), with explicit cycling degradation
-  cost and grid-connection constraints.
-- **Policy-regime switch:** Configurable market scenarios to test C&I BESS
-  economics under Switzerland's evolving framework (Swissgrid Balancing Roadmap
-  2026–2030):
+### Milestone 2 — LP Dispatch Optimizer & Swiss Policy-Regime Switch *(Complete)*
+- **Stacked-value LP optimizer (`bess_agent/optimize.py`):** Monthly-coupled
+  sparse LP (`scipy` / HiGHS) co-optimizing self-consumption, monthly peak
+  shaving, and Day-Ahead arbitrage with explicit cycling degradation cost and
+  grid-connection import/export caps.
+- **Policy-regime switch (`PolicyRegime`):**
   - `da_only`: Behind-the-meter bill optimization + Day-Ahead spot arbitrage.
-  - `single_imbalance_2026`: Adds exposure/value modeling under Switzerland's
-    single imbalance pricing regime.
-  - `flexibility_stack`: Reserves power/energy headroom for aggregated ancillary
-    services (FCR/aFRR) alongside behind-the-meter value streams.
-- **Swiss C&I presets:** Realistic Swiss DSO tariff structures (high/low tariff
-  windows, monthly power peaks, grid-usage fees) and `CHF`/`EUR` handling.
+  - `single_imbalance_2026`: Switzerland's Jan 2026 Single Imbalance Pricing
+    settlement (pure passive balancing or forecast-error hedging).
+  - `flexibility_stack`: Symmetric power/energy headroom reservation for
+    VPP-aggregated ancillary services (FCR / aFRR) with explicit
+    `vpp_fee_share` and optional time-varying `EUR/MW/h` clearing series.
+- **Swiss C&I tariff presets & market data tools:** EUR-converted
+  `swiss_tariff_preset()` factory (`ch_ci_lv`, `ch_ci_mv`, `ch_ci_hv`),
+  `synthetic_imbalance_prices()`, `synthetic_reserve_prices()`, extended
+  `plot_profiles()`, and `scripts/fetch_imbalance_prices.py`.
 
-### Milestone 3 — AI Agent & Tool-Use Harness
-- Wrap `validate_profile`, `simulate`, `optimize`, `evaluate_case`, and
-  `sweep_sizes` as schema-validated tools (MCP server / function-calling loop).
+### Milestone 3 — AI Agent & Tool-Use Harness *(Next)*
+- Wrap `validate_profile`, `simulate`, `optimize_dispatch`, `evaluate_case`,
+  `evaluate_result`, and `sweep_sizes` as schema-validated tools (MCP server /
+  function-calling loop).
 - Enforce strict separation: the agent must ask for missing site/tariff/CAPEX
   inputs, surface data-quality warnings, and quote only verified tool outputs
   in its final commercial memo.
